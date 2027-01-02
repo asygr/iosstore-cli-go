@@ -2,9 +2,13 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	stdruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -590,6 +594,13 @@ func dispatch(method string, args core.JSON, id int64, emit Emit) (core.JSON, er
 		return core.JSONObjectValue(
 			core.JSONMember{Key: "removed", Value: core.JSONBoolValue(removed)},
 		), nil
+	case "authorizeFairPlay":
+		return AuthorizeFairPlay(
+			context.Background(),
+			jsonText(args, "machineName"),
+			jsonText(args, "output"),
+			jsonFlag(args, "replace", true),
+		)
 	case "inspectIpa":
 		return InspectIPA(jsonText(args, "path"))
 	default:
@@ -639,6 +650,120 @@ func Init(configJSON string) string {
 		core.JSONMember{Key: "cacheDir", Value: core.JSONStringValue(cache)},
 		core.JSONMember{Key: "hardwareId", Value: core.JSONStringValue(id.String())},
 	)).Dump()
+}
+
+// AuthorizeFairPlay 通过纯 Go 协议（/commerce/machine/authorize + Keybag 纯算解密）
+// 为当前已登录 Apple 账号获取 FairPlay 授权并生成标准 IPATFPA1 (.fpauth)，
+// 自动导入到 stateDir，并可选同步导出到 outPath（零 Mac 依赖、零 CGO）。
+func AuthorizeFairPlay(ctx context.Context, machineName, outPath string, replace bool) (core.JSON, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg, err := core.Config()
+	if err != nil {
+		return core.JSON{}, err
+	}
+	appCtx, err := store.CurrentApplicationContext()
+	if err != nil {
+		return core.JSON{}, err
+	}
+	account, ok, err := appCtx.Accounts().LoadOptional()
+	if err != nil {
+		return core.JSON{}, err
+	}
+	if !ok || strings.TrimSpace(account.DirectoryServicesID) == "" || strings.TrimSpace(account.PasswordToken) == "" {
+		return core.JSON{}, core.NewError("not signed in: run `iosstore-cli login` first")
+	}
+	dsid, err := strconv.ParseUint(strings.TrimSpace(account.DirectoryServicesID), 10, 64)
+	if err != nil || dsid == 0 {
+		return core.JSON{}, core.NewError("invalid account DSID")
+	}
+	mac6, err := core.HardwareMACAddress()
+	if err != nil {
+		return core.JSON{}, err
+	}
+	hw := store.HardwareID(mac6)
+
+	sapCfg, _ := store.FetchSapConfig()
+	genKB := func(h store.HardwareID, d uint64) ([]byte, [52]byte, error) {
+		return fairplay.GenerateKBSyncWithPayload(h[:], d, fairplay.KBSyncDefaultTxType, rand.Reader)
+	}
+	if strings.TrimSpace(machineName) == "" {
+		machineName = "MacBook Pro"
+	}
+
+	keybagBytes, payload52, err := store.AuthorizeMachineKeybag(ctx, cfg.StateDir, hw, account, machineName, sapCfg, genKB)
+	if err != nil && core.HasErrorKind(err, core.ErrorKindPasswordTokenExpired) && strings.TrimSpace(account.Password) != "" {
+		if refreshed, rerr := store.Refresh(ctx, appCtx, account); rerr == nil {
+			account = refreshed
+			keybagBytes, payload52, err = store.AuthorizeMachineKeybag(ctx, cfg.StateDir, hw, account, machineName, sapCfg, genKB)
+		}
+	}
+	if err != nil {
+		return core.JSON{}, err
+	}
+	defer core.SecureZero(keybagBytes)
+	defer clear(payload52[:])
+
+	sidbBytes, err := fairplay.ImportKeybag(keybagBytes, payload52, mac6, dsid)
+	if err != nil {
+		return core.JSON{}, core.WithContext("decrypt Apple keybag", err)
+	}
+	defer core.SecureZero(sidbBytes)
+
+	fpauthBytes, err := fairplay.EncodeContainers(ctx, mac6, [][]byte{sidbBytes})
+	if err != nil {
+		return core.JSON{}, core.WithContext("encode FairPlay authorization", err)
+	}
+	defer core.SecureZero(fpauthBytes)
+
+	staging := core.PathJoin(cfg.StateDir, "staging")
+	if err := core.CreateDirAll(staging, 0o700); err != nil {
+		return core.JSON{}, err
+	}
+	_ = core.SetPermissions(staging, 0o700)
+	staged := core.PathJoin(staging, "authorize.fpauth")
+	_, _ = core.RemoveFile(staged)
+	defer func() { _, _ = core.RemoveFile(staged) }()
+
+	f, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return core.JSON{}, core.IOError("open "+staged, err)
+	}
+	if _, err := f.Write(fpauthBytes); err != nil {
+		_ = f.Close()
+		return core.JSON{}, core.IOError("write "+staged, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return core.JSON{}, core.IOError("sync "+staged, err)
+	}
+	if err := f.Close(); err != nil {
+		return core.JSON{}, core.IOError("close "+staged, err)
+	}
+
+	savedPath, err := fairplay.AuthorizationImportSaved(ctx, cfg.StateDir, staged, replace)
+	if err != nil {
+		return core.JSON{}, err
+	}
+
+	exportedVal := core.JSONNullValue()
+	if strings.TrimSpace(outPath) != "" {
+		if err := os.WriteFile(outPath, fpauthBytes, 0o600); err != nil {
+			return core.JSON{}, core.IOError("write "+outPath, err)
+		}
+		exportedVal = core.JSONStringValue(outPath)
+	}
+
+	sum := sha256.Sum256(fpauthBytes)
+	return core.JSONObjectValue(
+		core.JSONMember{Key: "authorized", Value: core.JSONBoolValue(true)},
+		core.JSONMember{Key: "bytes", Value: core.JSONIntValue(int64(len(fpauthBytes)))},
+		core.JSONMember{Key: "sha256", Value: core.JSONStringValue(hex.EncodeToString(sum[:]))},
+		core.JSONMember{Key: "hardwareId", Value: core.JSONStringValue(core.HexUpper(mac6[:]))},
+		core.JSONMember{Key: "savedPath", Value: core.JSONStringValue(savedPath)},
+		core.JSONMember{Key: "output", Value: exportedVal},
+	), nil
 }
 
 // Call 分发方法调用并返回 JSON 信封字符串；operation 用于 Cancel(operation)。

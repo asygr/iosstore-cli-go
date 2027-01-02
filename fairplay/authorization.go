@@ -273,8 +273,9 @@ func ReadAuthorizationFile(ctx context.Context, inputPath string) (*core.SecretB
 	return result, nil
 }
 
-// ExportContainers writes an IPATFPA1 export of 1-2 distinct containers.
-func ExportContainers(ctx context.Context, path string, hardware [6]byte, containers [][]byte) error {
+// EncodeContainers encodes 1-2 distinct SIDB containers into a verified IPATFPA1
+// authorization payload in memory without touching the filesystem.
+func EncodeContainers(ctx context.Context, hardware [6]byte, containers [][]byte) ([]byte, error) {
 	var unique [][]byte
 	for _, container := range containers {
 		seen := false
@@ -289,7 +290,7 @@ func ExportContainers(ctx context.Context, path string, hardware [6]byte, contai
 		}
 	}
 	if len(unique) == 0 || len(unique) > 2 {
-		return core.NewError("Invalid authorization database count.")
+		return nil, core.NewError("Invalid authorization database count.")
 	}
 	data := make([]byte, 0, 15+len(unique)*4)
 	data = append(data, authorizationMagic...)
@@ -297,15 +298,26 @@ func ExportContainers(ctx context.Context, path string, hardware [6]byte, contai
 	data = append(data, byte(len(unique)))
 	for _, container := range unique {
 		if len(container) > MaxStateBytes {
-			return core.NewError("Authorization database exceeds its size limit.")
+			return nil, core.NewError("Authorization database exceeds its size limit.")
 		}
 		var length [4]byte
 		binary.LittleEndian.PutUint32(length[:], uint32(len(container)))
 		data = append(data, length[:]...)
 		data = append(data, container...)
 	}
-	if _, err := ParseAuthorization(ctx, data); err != nil {
-		return AddAuthorizationContext(err, AuthorizationInvalid)
+	parsed, err := ParseAuthorization(ctx, data)
+	if err != nil {
+		return nil, AddAuthorizationContext(err, AuthorizationInvalid)
+	}
+	parsed.Wipe()
+	return data, nil
+}
+
+// ExportContainers writes an IPATFPA1 export of 1-2 distinct containers.
+func ExportContainers(ctx context.Context, path string, hardware [6]byte, containers [][]byte) error {
+	data, err := EncodeContainers(ctx, hardware, containers)
+	if err != nil {
+		return err
 	}
 	return writeAuthorizationExport(ctx, path, data, false)
 }

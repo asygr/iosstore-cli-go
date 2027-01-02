@@ -54,6 +54,8 @@ const usageTemplate = "iosstore-cli %s — App Store 下载 + FairPlay 离线解
 	"                              用已导入的 .fpauth 离线解密 FairPlay 加密的 IPA\n" +
 	"  inspect <ipa>               检查 IPA 的加密状态与基本信息\n" +
 	"  auth-status                 查看 FairPlay 授权状态\n" +
+	"  authorize-auth [--machine-name NAME] [-o|--out PATH] [--replace]\n" +
+	"                              纯 Go 协议向 Apple 获取 FairPlay 授权 (.fpauth) 并自动保存（无需 Mac）\n" +
 	"  import-auth <authorization.fpauth> [--replace]\n" +
 	"                              导入从 Apple 芯片 Mac 导出的 FairPlay 授权\n" +
 	"  export-auth [-o|--out PATH] [-f|--force] [--sidb PATH] [--hardware-id MAC] [--interface en0] [--verify PATH]\n" +
@@ -117,7 +119,7 @@ var valueOptions = []string{
 	"--out", "-o", "--output", "--version",
 	"--report", "--page", "--limit", "--app-id",
 	"--bundle-id", "--data", "--authorization",
-	"--sidb", "--hardware-id", "--interface", "--verify",
+	"--sidb", "--hardware-id", "--interface", "--verify", "--machine-name",
 }
 
 var boolOptions = []string{
@@ -1076,6 +1078,21 @@ func execute(options *Options, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if command == "auth-status" {
 		return printValue(options, command, callEngine("authorizationStatus", core.JSONObjectValue(), stderr), stdout, stderr)
+	}
+	if command == "authorize-auth" || command == "fetch-auth" {
+		machineName := options.value("--machine-name", "MacBook Pro")
+		outPath := options.value("-o", options.value("--out", options.value("--output", "")))
+		if outPath != "" {
+			if absOut, err := filepath.Abs(outPath); err == nil {
+				outPath = absOut
+			}
+		}
+		args := core.JSONObjectValue(
+			core.JSONMember{Key: "machineName", Value: core.JSONStringValue(machineName)},
+			core.JSONMember{Key: "output", Value: core.JSONStringValue(outPath)},
+			core.JSONMember{Key: "replace", Value: core.JSONBoolValue(true)},
+		)
+		return printValue(options, command, callEngine("authorizeFairPlay", args, stderr), stdout, stderr)
 	}
 	if command == "import-auth" {
 		if len(options.positional) < 2 {

@@ -522,22 +522,38 @@ func GenerateKBSync(hw []byte, dsid uint64) ([]byte, error) {
 // hardware identifier (1..20 bytes), nonzero DSID, transaction type (typically
 // 0 or 1), and random source (nil defaults to crypto/rand.Reader).
 func GenerateKBSyncWithTx(hw []byte, dsid uint64, txType uint32, rng io.Reader) ([]byte, error) {
+	blob, _, err := GenerateKBSyncWithPayload(hw, dsid, txType, rng)
+	return blob, err
+}
+
+// GenerateKBSyncWithPayload generates a 212-byte FairPlay KBSync blob and also
+// returns the 52-byte session payload (SessionID31 || Salt48NZ) required to
+// decrypt the Store keybag returned by authorizeMachine.
+func GenerateKBSyncWithPayload(hw []byte, dsid uint64, txType uint32, rng io.Reader) ([]byte, [52]byte, error) {
+	var payload [52]byte
 	if len(hw) < KBSyncMinHWLen || len(hw) > KBSyncMaxHWLen {
-		return nil, fmt.Errorf("kbsync: invalid hardware id length %d (want %d..%d)", len(hw), KBSyncMinHWLen, KBSyncMaxHWLen)
+		return nil, payload, fmt.Errorf("kbsync: invalid hardware id length %d (want %d..%d)", len(hw), KBSyncMinHWLen, KBSyncMaxHWLen)
 	}
 	if dsid == 0 {
-		return nil, errors.New("kbsync: requires a nonzero account DSID")
+		return nil, payload, errors.New("kbsync: requires a nonzero account DSID")
 	}
 	if rng == nil {
 		rng = rand.Reader
 	}
 	var nonce [kbsyncNonceLen]byte
 	if _, err := io.ReadFull(rng, nonce[:]); err != nil {
-		return nil, fmt.Errorf("kbsync: read nonce: %w", err)
+		return nil, payload, fmt.Errorf("kbsync: read nonce: %w", err)
 	}
 	ptRnd, err := fillKBSyncPlaintextRandom(rng)
 	if err != nil {
-		return nil, fmt.Errorf("kbsync: read payload entropy: %w", err)
+		return nil, payload, fmt.Errorf("kbsync: read payload entropy: %w", err)
 	}
-	return generateKBSyncDeterministic(hw, dsid, 0, txType, nonce, ptRnd)
+	binary.BigEndian.PutUint32(payload[0:4], ptRnd.SessionID31&0x7fffffff)
+	copy(payload[4:52], ptRnd.Salt48NZ[:])
+	blob, err := generateKBSyncDeterministic(hw, dsid, 0, txType, nonce, ptRnd)
+	if err != nil {
+		clear(payload[:])
+		return nil, payload, err
+	}
+	return blob, payload, nil
 }
